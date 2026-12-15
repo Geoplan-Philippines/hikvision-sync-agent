@@ -16,7 +16,7 @@
     "test:users": "npm run build && node scripts/test-users-sync.mjs",
     "generate-icon": "node scripts/generate-icon.mjs",
     "start": "npm run build && electron .",
-    "dist:win": "npm run build && npm run generate-icon && electron-builder --win nsis --x64"
+    "dist:win": "npm run build && npm run generate-icon && electron-builder --win nsis --x64 --publish never"
   },
   "keywords": [],
   "author": "",
