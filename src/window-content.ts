@@ -203,7 +203,7 @@ export const CONFIG_WINDOW_HTML = `<!doctype html>
       <p>This agent reads attendance from your Hikvision device and sends it to Meedo. To set it up you'll need:</p>
       <ul>
         <li>The device's IP address and an admin login</li>
-        <li>Your Meedo API address</li>
+        <li>Your Meedo API address and biometric ingest key</li>
         <li>The daily hours you want it to run</li>
       </ul>
       <p>Fill in the three steps below, then use Test connection to check everything before you save.</p>
@@ -220,7 +220,8 @@ export const CONFIG_WINDOW_HTML = `<!doctype html>
       <fieldset>
         <legend><span class="step-n" aria-hidden="true">2</span> Choose the destination</legend>
         <div class="grid">
-          <div class="full"><label for="vps">API base URL<abbr class="req" title="Required">*</abbr></label><input id="vps" type="url" required placeholder="https://api.example.com"><p class="field-help">Your Meedo attendance API address. Ask your administrator if you're unsure.</p></div>
+          <div class="full"><label for="vps">API base URL<abbr class="req" title="Required">*</abbr></label><input id="vps" type="url" required placeholder="https://api.example.com/api/v1"><p class="field-help">Your Meedo attendance API address (including /api/v1). Ask your administrator if you're unsure.</p></div>
+          <div class="full"><label for="ingest-key">Biometric ingest key<abbr class="req" title="Required">*</abbr></label><div class="input-wrap"><input id="ingest-key" type="password" required minlength="32" autocomplete="new-password" placeholder="At least 32 characters"><button type="button" class="toggle-visibility" id="toggle-ingest-key" aria-label="Show ingest key" aria-pressed="false">Show</button></div><p class="field-help">Must match BIOMETRIC_INGEST_KEY on the Meedo server. Stored locally on this PC.</p></div>
           <div class="full check"><label><input id="realtime" type="checkbox"> Enable real-time biometric trigger (scheduled recovery remains active)</label></div>
         </div>
       </fieldset>
@@ -273,6 +274,7 @@ export const CONFIG_WINDOW_HTML = `<!doctype html>
     const fields = {
       host: document.getElementById('host'), username: document.getElementById('username'),
       password: document.getElementById('password'), vps: document.getElementById('vps'),
+      ingestKey: document.getElementById('ingest-key'),
       interval: document.getElementById('interval'), start: document.getElementById('start'),
       end: document.getElementById('end'), realtime: document.getElementById('realtime')
     };
@@ -368,6 +370,7 @@ export const CONFIG_WINDOW_HTML = `<!doctype html>
       fields.username.value = config.HIKVISION_USER || '';
       fields.password.value = config.HIKVISION_PASS || '';
       fields.vps.value = config.VPS_URL || '';
+      fields.ingestKey.value = config.BIOMETRIC_INGEST_KEY || '';
       fields.interval.value = config.SYNC_INTERVAL_MINUTES || 30;
       fields.start.value = config.SYNC_START_TIME || '09:00';
       fields.end.value = config.SYNC_END_TIME || '20:00';
@@ -403,6 +406,8 @@ export const CONFIG_WINDOW_HTML = `<!doctype html>
         'DIGEST CHALLENGE ACCEPTED': 'Digest authentication challenge accepted',
         'REGISTERED BIOMETRIC IDS': 'Registered biometric IDs loaded',
         'EVENTS FOUND': 'Attendance events scanned',
+        'DEVICE USERS SYNCED': 'Device user directory synced',
+        'DEVICE USERS SYNC SKIPPED': 'Device user directory sync skipped',
         'SYNC SUCCESS COUNT': 'Sync cycle completed',
         'HIKVISION AUTHENTICATION HALTED': 'Hikvision authentication stopped for safety',
         'ERROR DETAILS': 'Operation failed'
@@ -442,21 +447,26 @@ export const CONFIG_WINDOW_HTML = `<!doctype html>
       const result = await api.saveConfig({
         HIKVISION_HOST: fields.host.value, HIKVISION_USER: fields.username.value,
         HIKVISION_PASS: fields.password.value, VPS_URL: fields.vps.value,
+        BIOMETRIC_INGEST_KEY: fields.ingestKey.value,
         SYNC_INTERVAL_MINUTES: Number(fields.interval.value),
         SYNC_START_TIME: fields.start.value, SYNC_END_TIME: fields.end.value,
         REALTIME_ENABLED: fields.realtime.checked
       });
       showMessage(result.message, !result.ok);
     });
-    const togglePassword = document.getElementById('toggle-password');
-    togglePassword.addEventListener('click', () => {
-      const reveal = fields.password.type === 'password';
-      fields.password.type = reveal ? 'text' : 'password';
-      togglePassword.textContent = reveal ? 'Hide' : 'Show';
-      togglePassword.setAttribute('aria-label', reveal ? 'Hide password' : 'Show password');
-      togglePassword.setAttribute('aria-pressed', String(reveal));
-      fields.password.focus();
-    });
+    function bindVisibilityToggle(buttonId, input, label) {
+      const button = document.getElementById(buttonId);
+      button.addEventListener('click', () => {
+        const reveal = input.type === 'password';
+        input.type = reveal ? 'text' : 'password';
+        button.textContent = reveal ? 'Hide' : 'Show';
+        button.setAttribute('aria-label', (reveal ? 'Hide ' : 'Show ') + label);
+        button.setAttribute('aria-pressed', String(reveal));
+        input.focus();
+      });
+    }
+    bindVisibilityToggle('toggle-password', fields.password, 'password');
+    bindVisibilityToggle('toggle-ingest-key', fields.ingestKey, 'ingest key');
     const testButton = document.getElementById('test');
     const testResults = document.getElementById('test-results');
     const TEST_ICONS = {
@@ -482,7 +492,8 @@ export const CONFIG_WINDOW_HTML = `<!doctype html>
       try {
         const result = await api.testConnection({
           HIKVISION_HOST: fields.host.value, HIKVISION_USER: fields.username.value,
-          HIKVISION_PASS: fields.password.value, VPS_URL: fields.vps.value
+          HIKVISION_PASS: fields.password.value, VPS_URL: fields.vps.value,
+          BIOMETRIC_INGEST_KEY: fields.ingestKey.value
         });
         setTestRow('test-hik', result.hikvision.ok ? 'ok' : 'error', testMessage(result.hikvision));
         setTestRow('test-vps', result.vps.ok ? 'ok' : 'error', testMessage(result.vps));

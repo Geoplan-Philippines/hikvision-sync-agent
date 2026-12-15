@@ -7,6 +7,7 @@ import {
 import { writeLog as log } from './logger.js';
 
 const EVENT_PATH = '/ISAPI/AccessControl/AcsEvent?format=json';
+const USER_INFO_PATH = '/ISAPI/AccessControl/UserInfo/Search?format=json';
 const DEFAULT_TIMEOUT_MS = 8_000;
 const MAX_REQUESTS_PER_DIGEST_SESSION = 8;
 // Extra authenticated attempts with a fresh Digest handshake before giving up on a 401.
@@ -19,6 +20,12 @@ export interface AttendanceQuery {
   maxResults: number;
   startTime: string;
   endTime: string;
+}
+
+export interface UserSearchQuery {
+  searchId: string;
+  position: number;
+  maxResults: number;
 }
 
 export interface DigestChallenge {
@@ -141,6 +148,15 @@ export class HikvisionClient {
     this.resetDigestSession();
     log('info', 'DIGEST SESSION STARTED', {
       reason: 'Nonce counter reset for a new Hikvision event-search cycle.',
+    });
+    return true;
+  }
+
+  beginUserSearch(): boolean {
+    if (isHikvisionAuthenticationHalted()) return false;
+    this.resetDigestSession();
+    log('info', 'DIGEST SESSION STARTED', {
+      reason: 'Nonce counter reset for a new Hikvision user-directory search cycle.',
     });
     return true;
   }
@@ -316,6 +332,20 @@ export class HikvisionClient {
           minor: 38,
           startTime: query.startTime,
           endTime: query.endTime,
+        },
+      }),
+    });
+  }
+
+  searchUsers(query: UserSearchQuery): Promise<unknown | null> {
+    return this.request(USER_INFO_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, application/xml' },
+      body: JSON.stringify({
+        UserInfoSearchCond: {
+          searchID: query.searchId,
+          searchResultPosition: query.position,
+          maxResults: query.maxResults,
         },
       }),
     });

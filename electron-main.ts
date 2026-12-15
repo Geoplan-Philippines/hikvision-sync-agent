@@ -18,6 +18,7 @@ import {
   appDirectory,
   applyConfig,
   loadInstalledConfig,
+  loadPartialInstalledConfig,
   saveInstalledConfig,
   validateConfig,
   type AgentConfig,
@@ -74,6 +75,7 @@ let authRecoveryTimer: NodeJS.Timeout | null = null;
 let authRecoveryAttempt = 0;
 let syncInProgress = false;
 let currentConfig: AgentConfig | null = null;
+let prefillConfig: Partial<AgentConfig> | null = null;
 let logStream: WriteStream | null = null;
 let forceQuit = false;
 let status: AgentStatus = {
@@ -232,6 +234,7 @@ function environmentDefaults(): AgentConfig {
     HIKVISION_USER: process.env.HIKVISION_USER ?? DEFAULT_CONFIG.HIKVISION_USER,
     HIKVISION_PASS: process.env.HIKVISION_PASS ?? DEFAULT_CONFIG.HIKVISION_PASS,
     VPS_URL: process.env.VPS_URL ?? DEFAULT_CONFIG.VPS_URL,
+    BIOMETRIC_INGEST_KEY: process.env.BIOMETRIC_INGEST_KEY ?? DEFAULT_CONFIG.BIOMETRIC_INGEST_KEY,
     SYNC_INTERVAL_MINUTES: Number(process.env.SYNC_INTERVAL_MINUTES) || DEFAULT_CONFIG.SYNC_INTERVAL_MINUTES,
     SYNC_START_TIME: process.env.SYNC_START_TIME ?? DEFAULT_CONFIG.SYNC_START_TIME,
     SYNC_END_TIME: process.env.SYNC_END_TIME ?? DEFAULT_CONFIG.SYNC_END_TIME,
@@ -498,7 +501,7 @@ async function launchUninstaller(): Promise<{ ok: boolean; message: string } | n
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle('config:get', () => currentConfig ?? environmentDefaults());
+  ipcMain.handle('config:get', () => currentConfig ?? { ...environmentDefaults(), ...prefillConfig });
   ipcMain.handle('status:get', () => status);
   ipcMain.handle('window:hide', () => mainWindow?.hide());
   ipcMain.handle('logs:get', () => readRecentLogs());
@@ -539,7 +542,7 @@ function registerIpcHandlers(): void {
     const config = (value && typeof value === 'object' ? value : {}) as Record<string, unknown>;
     const [hikvision, vps] = await Promise.all([
       probeHikvision(String(config.HIKVISION_HOST ?? ''), String(config.HIKVISION_USER ?? ''), String(config.HIKVISION_PASS ?? '')),
-      probeVps(String(config.VPS_URL ?? '')),
+      probeVps(String(config.VPS_URL ?? ''), String(config.BIOMETRIC_INGEST_KEY ?? '')),
     ]);
     return { hikvision, vps };
   });
@@ -576,13 +579,16 @@ async function initialize(): Promise<void> {
     return;
   }
 
+  let configLoadError: string | null = null;
   try {
     currentConfig = await loadInstalledConfig();
   } catch (error) {
+    configLoadError = error instanceof Error ? error.message : String(error);
     log('error', 'CONFIGURATION LOAD FAILED', {
-      message: error instanceof Error ? error.message : String(error),
+      message: configLoadError,
     });
     currentConfig = null;
+    prefillConfig = await loadPartialInstalledConfig();
   }
 
   if (currentConfig) {
@@ -600,6 +606,8 @@ async function initialize(): Promise<void> {
       scheduleDailyLifecycle();
     }
     scheduleNextIntervalSync();
+  } else if (configLoadError) {
+    setStatus(`Configuration update required: ${configLoadError}`);
   } else {
     setStatus('Configuration required.');
   }

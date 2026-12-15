@@ -93,21 +93,28 @@ export async function probeHikvision(hostRaw: string, username: string, password
   return { ok: true, message: 'Connected to the device.', detail: deviceName ? `Device: ${deviceName}` : undefined };
 }
 
-export async function probeVps(urlRaw: string): Promise<ProbeResult> {
+export async function probeVps(urlRaw: string, ingestKeyRaw = ''): Promise<ProbeResult> {
   const raw = String(urlRaw || '').trim();
   if (!raw) return { ok: false, message: 'Enter the API URL first.' };
+  const ingestKey = String(ingestKeyRaw || '').trim();
+  if (!ingestKey) return { ok: false, message: 'Enter the biometric ingest key first.' };
+
   let target: string;
   try {
     const parsed = new URL(raw);
     if (!/^https?:$/.test(parsed.protocol)) throw new Error('protocol');
-    target = parsed.toString();
+    const base = raw.replace(/\/+$/, '');
+    target = `${base}/attendance/biometrics/ids`;
   } catch {
-    return { ok: false, message: 'That API URL is not valid.', detail: 'Include https:// at the start, for example https://api.example.com.' };
+    return { ok: false, message: 'That API URL is not valid.', detail: 'Include https:// at the start, for example https://api.example.com/api/v1.' };
   }
 
   let response: Response;
   try {
-    response = await fetchWithTimeout(target, { method: 'GET' });
+    response = await fetchWithTimeout(target, {
+      method: 'GET',
+      headers: { 'x-biometric-key': ingestKey },
+    });
   } catch (error) {
     const name = error instanceof Error ? error.name : '';
     return {
@@ -118,5 +125,28 @@ export async function probeVps(urlRaw: string): Promise<ProbeResult> {
         : "Check the URL and this PC's internet connection.",
     };
   }
-  return { ok: true, message: 'Reached the API server.', detail: `Server responded (HTTP ${response.status}).` };
+
+  await response.arrayBuffer().catch(() => undefined);
+
+  if (response.status === 401) {
+    return {
+      ok: false,
+      message: 'Biometric ingest key was rejected.',
+      detail: 'Reached the API (HTTP 401), but x-biometric-key did not match the server BIOMETRIC_INGEST_KEY.',
+    };
+  }
+  if (response.status === 404) {
+    return {
+      ok: false,
+      message: 'Biometric endpoint not found (HTTP 404).',
+      detail: 'Check that the API base URL includes /api/v1.',
+    };
+  }
+  if (!response.ok) {
+    return {
+      ok: false,
+      message: `The API responded with an error (HTTP ${response.status}).`,
+    };
+  }
+  return { ok: true, message: 'Connected to the Meedo API.', detail: 'Biometric ingest key accepted.' };
 }

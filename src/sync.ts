@@ -8,6 +8,9 @@ import { writeLog as log } from './logger.js';
 
 const PAGE_SIZE = 30;
 const MAX_PAGES = 100;
+const USER_INFO_PAGE_SIZE = 10;
+const USER_INFO_MAX_PAGES = 300;
+const USER_SYNC_MIN_INTERVAL_MS = 15 * 60 * 1000;
 const MAX_SYNCED_IDS = 20_000;
 const MAX_RETRY_ATTEMPTS = 10;
 const MAX_VPS_BATCH_SIZE = 100;
@@ -29,6 +32,21 @@ export interface BiometricEvent {
   timestamp: string;
 }
 
+export interface DeviceDirectoryUser {
+  employeeNo: string;
+  name: string;
+  userType: string;
+  enabled: boolean;
+}
+
+export interface DeviceDirectorySyncResponse {
+  total: number;
+  created: number;
+  updated: number;
+  removed: number;
+  syncedAt: string;
+}
+
 export type SyncSource =
   | 'scheduled'
   | 'morning_catch_up'
@@ -46,6 +64,7 @@ interface SyncState {
   version: number;
   syncedIds: string[];
   lastSeenAt: string | null;
+  lastUserSyncAt: string | null;
   retryQueue: RetryItem[];
 }
 
@@ -121,6 +140,68 @@ function scalar(value: unknown): string {
   if (Array.isArray(value)) return scalar(value[0]);
   if (isRecord(value) && '_' in value) return scalar(value._);
   return value == null ? '' : String(value).trim();
+}
+
+function parseBoolean(value: unknown, fallback: boolean): boolean {
+  if (typeof value === 'boolean') return value;
+  const text = scalar(value).toLowerCase();
+  if (!text) return fallback;
+  if (['true', '1', 'yes', 'on'].includes(text)) return true;
+  if (['false', '0', 'no', 'off'].includes(text)) return false;
+  return fallback;
+}
+
+function looksLikeDeviceUser(value: unknown): value is UnknownRecord {
+  return isRecord(value) && (
+    property(value, 'employeeNo') != null ||
+    property(value, 'name') != null ||
+    property(value, 'userType') != null
+  );
+}
+
+export function extractDeviceUsers(data: unknown): UnknownRecord[] {
+  const search = property(data, 'UserInfoSearch') ?? data;
+  const rawList = property(search, 'UserInfo') ?? property(search, 'UserInfoList');
+  if (!rawList) return [];
+
+  const extracted: unknown[] = [];
+  for (const item of asArray(rawList)) {
+    if (looksLikeDeviceUser(item)) extracted.push(item);
+    extracted.push(...asArray(property(item, 'UserInfo')));
+  }
+  return extracted.filter(looksLikeDeviceUser);
+}
+
+export function normalizeDeviceUser(raw: UnknownRecord): DeviceDirectoryUser | null {
+  const employeeNo = scalar(property(raw, 'employeeNo'));
+  if (!employeeNo) return null;
+  const name = scalar(property(raw, 'name'));
+  const userType = scalar(property(raw, 'userType')) || 'normal';
+  const valid = property(raw, 'Valid');
+  const enabled = parseBoolean(isRecord(valid) ? property(valid, 'enable') : undefined, true);
+  return { employeeNo, name, userType, enabled };
+}
+
+function userSearchMetadata(data: unknown): { status: string; total: number | null } {
+  const search = property(data, 'UserInfoSearch') ?? data;
+  const rawTotal = scalar(property(search, 'totalMatches'));
+  const parsedTotal = rawTotal ? Number(rawTotal) : Number.NaN;
+  return {
+    status: scalar(property(search, 'responseStatusStrg')),
+    total: Number.isFinite(parsedTotal) ? parsedTotal : null,
+  };
+}
+
+export function shouldSyncDeviceUsers(
+  source: SyncSource,
+  lastUserSyncAt: string | null,
+  now: Date = new Date(),
+): boolean {
+  if (source === 'manual' || source === 'morning_catch_up') return true;
+  if (source !== 'scheduled') return false;
+  if (!lastUserSyncAt) return true;
+  const lastSyncMs = Date.parse(lastUserSyncAt);
+  return Number.isNaN(lastSyncMs) || now.getTime() - lastSyncMs >= USER_SYNC_MIN_INTERVAL_MS;
 }
 
 export function normalizeEvent(raw: UnknownRecord): BiometricEvent | null {
@@ -245,6 +326,7 @@ async function loadState(): Promise<SyncState> {
         ? record.syncedIds.filter((id): id is string => typeof id === 'string').slice(-MAX_SYNCED_IDS)
         : [],
       lastSeenAt: typeof record.lastSeenAt === 'string' ? record.lastSeenAt : null,
+      lastUserSyncAt: typeof record.lastUserSyncAt === 'string' ? record.lastUserSyncAt : null,
       retryQueue: Array.isArray(record.retryQueue) ? record.retryQueue.filter(isRetryItem) : [],
     };
   } catch (error) {
@@ -255,7 +337,13 @@ async function loadState(): Promise<SyncState> {
         message: error instanceof Error ? error.message : String(error),
       });
     }
-    return { version: STATE_VERSION, syncedIds: [], lastSeenAt: null, retryQueue: [] };
+    return {
+      version: STATE_VERSION,
+      syncedIds: [],
+      lastSeenAt: null,
+      lastUserSyncAt: null,
+      retryQueue: [],
+    };
   }
 }
 
@@ -282,6 +370,12 @@ function apiUrl(path: string): string {
   return `${base}/attendance/${path}`;
 }
 
+function vpsHeaders(): Record<string, string> {
+  const key = (process.env.BIOMETRIC_INGEST_KEY ?? '').trim();
+  if (!key) throw new Error('Missing required environment variable: BIOMETRIC_INGEST_KEY');
+  return { 'x-biometric-key': key };
+}
+
 async function fetchRegisteredBiometricIds(): Promise<Set<string>> {
   const now = Date.now();
   if (registeredIdsCache && registeredIdsCache.expiresAt > now) {
@@ -295,6 +389,7 @@ async function fetchRegisteredBiometricIds(): Promise<Set<string>> {
 
   const response = await axios.get(apiUrl('biometrics/ids'), {
     timeout: Number(process.env.VPS_TIMEOUT_MS) || 8_000,
+    headers: vpsHeaders(),
   });
   const envelope = response.data as unknown;
   const payload = isRecord(envelope) && isRecord(envelope.data) ? envelope.data : envelope;
@@ -339,8 +434,115 @@ export function parseBatchIngestResponse(value: unknown): BatchIngestResponse {
 async function postEventBatch(events: BiometricEvent[]): Promise<BatchIngestResponse> {
   const response = await axios.post(apiUrl('events/biometric/batch'), { events }, {
     timeout: Number(process.env.VPS_TIMEOUT_MS) || 8_000,
+    headers: vpsHeaders(),
   });
   return parseBatchIngestResponse(response.data as unknown);
+}
+
+export async function fetchAllDeviceUsers(
+  client: Pick<typeof hikvision, 'beginUserSearch' | 'searchUsers'> = hikvision,
+): Promise<{ users: DeviceDirectoryUser[]; complete: boolean }> {
+  if (!client.beginUserSearch()) {
+    return { users: [], complete: false };
+  }
+  const searchId = String(Math.floor(Math.random() * 1_000_000_000));
+  const usersByEmployeeNo = new Map<string, DeviceDirectoryUser>();
+  let position = 0;
+
+  for (let page = 0; page < USER_INFO_MAX_PAGES; page += 1) {
+    const data = await client.searchUsers({
+      searchId,
+      position,
+      maxResults: USER_INFO_PAGE_SIZE,
+    });
+    if (!data) {
+      return { users: [...usersByEmployeeNo.values()], complete: false };
+    }
+
+    const pageUsers = extractDeviceUsers(data);
+    for (const rawUser of pageUsers) {
+      const normalized = normalizeDeviceUser(rawUser);
+      if (normalized) usersByEmployeeNo.set(normalized.employeeNo, normalized);
+    }
+
+    position += pageUsers.length;
+    const metadata = userSearchMetadata(data);
+    if (
+      pageUsers.length === 0 ||
+      metadata.status !== 'MORE' ||
+      (metadata.total !== null && position >= metadata.total)
+    ) {
+      return { users: [...usersByEmployeeNo.values()], complete: true };
+    }
+  }
+
+  log('warn', 'DEVICE USERS SYNC SKIPPED', {
+    reason: 'page_limit_reached',
+    maxPages: USER_INFO_MAX_PAGES,
+    fetched: usersByEmployeeNo.size,
+  });
+  return { users: [...usersByEmployeeNo.values()], complete: false };
+}
+
+function parseDeviceDirectorySyncResponse(value: unknown, fallbackTotal: number): DeviceDirectorySyncResponse {
+  const payload = isRecord(value) && isRecord(value.data) ? value.data : value;
+  if (!isRecord(payload)) {
+    return {
+      total: fallbackTotal,
+      created: 0,
+      updated: 0,
+      removed: 0,
+      syncedAt: new Date().toISOString(),
+    };
+  }
+  return {
+    total: Number(payload.total) || fallbackTotal,
+    created: Number(payload.created) || 0,
+    updated: Number(payload.updated) || 0,
+    removed: Number(payload.removed) || 0,
+    syncedAt: typeof payload.syncedAt === 'string' ? payload.syncedAt : new Date().toISOString(),
+  };
+}
+
+async function putDeviceUsers(users: DeviceDirectoryUser[]): Promise<DeviceDirectorySyncResponse> {
+  const response = await axios.put(apiUrl('biometrics/users'), { users }, {
+    timeout: Math.max(Number(process.env.VPS_TIMEOUT_MS) || 8_000, 15_000),
+    headers: vpsHeaders(),
+  });
+  return parseDeviceDirectorySyncResponse(response.data as unknown, users.length);
+}
+
+export async function syncDeviceUsers(
+  state: Pick<SyncState, 'lastUserSyncAt'>,
+  source: SyncSource,
+  now: Date = new Date(),
+  deps: {
+    fetchUsers?: () => Promise<{ users: DeviceDirectoryUser[]; complete: boolean }>;
+    pushUsers?: (users: DeviceDirectoryUser[]) => Promise<DeviceDirectorySyncResponse>;
+  } = {},
+): Promise<boolean> {
+  if (!shouldSyncDeviceUsers(source, state.lastUserSyncAt, now)) return false;
+
+  const fetchUsers = deps.fetchUsers ?? (() => fetchAllDeviceUsers());
+  const pushUsers = deps.pushUsers ?? putDeviceUsers;
+  const result = await fetchUsers();
+  if (!result.complete) {
+    log('warn', 'DEVICE USERS SYNC SKIPPED', {
+      reason: 'incomplete_device_read',
+      fetched: result.users.length,
+    });
+    return false;
+  }
+
+  const summary = await pushUsers(result.users);
+  state.lastUserSyncAt = now.toISOString();
+  log('info', 'DEVICE USERS SYNCED', {
+    total: summary.total,
+    created: summary.created,
+    updated: summary.updated,
+    removed: summary.removed,
+  });
+  return true;
 }
 
 async function fetchAllEvents(start: Date, end: Date): Promise<FetchResult> {
@@ -531,6 +733,16 @@ export default async function sync(source: SyncSource = 'scheduled'): Promise<vo
 
     synced += await deliverBatch(state, pending);
     if (result.complete) state.lastSeenAt = end.toISOString();
+    try {
+      await syncDeviceUsers(state, source, end);
+    } catch (userSyncError) {
+      const response = axios.isAxiosError(userSyncError) ? userSyncError.response : undefined;
+      log('error', 'ERROR DETAILS', {
+        stage: 'device_users_sync',
+        status: response?.status,
+        message: userSyncError instanceof Error ? userSyncError.message : String(userSyncError),
+      });
+    }
     await saveState(state);
     log('info', 'SYNC SUCCESS COUNT', { synced, queued: state.retryQueue.length });
   } catch (error) {
